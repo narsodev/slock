@@ -1,7 +1,8 @@
 /* See LICENSE file for license details. */
+#ifdef __linux__
+#define _GNU_SOURCE
+#else
 #define _XOPEN_SOURCE 500
-#if HAVE_SHADOW_H
-#include <shadow.h>
 #endif
 
 #include <ctype.h>
@@ -9,11 +10,15 @@
 #include <grp.h>
 #include <pwd.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/un.h>
+#include <security/pam_appl.h>
 #include <X11/extensions/Xrandr.h>
 #include <X11/keysym.h>
 #include <X11/Xlib.h>
@@ -27,6 +32,7 @@ enum {
 	INIT,
 	INPUT,
 	FAILED,
+	PAM,
 	NUMCOLS
 };
 
@@ -82,55 +88,137 @@ dontkillme(void)
 }
 #endif
 
-static const char *
-gethash(void)
+static int
+pam_conv_fn(int num_msg, const struct pam_message **msg,
+            struct pam_response **resp, void *appdata_ptr)
 {
-	const char *hash;
-	struct passwd *pw;
+	const char *pw = appdata_ptr;
+	struct pam_response *r;
+	size_t pwlen;
+	int i, j, err = PAM_CONV_ERR;
 
-	/* Check if the current user has a password entry */
+	if (num_msg <= 0 || num_msg > PAM_MAX_NUM_MSG || !msg || !resp)
+		return PAM_CONV_ERR;
+
+	if (!(r = calloc((size_t)num_msg, sizeof(*r))))
+		return PAM_BUF_ERR;
+
+	for (i = 0; i < num_msg; i++) {
+		if (!msg[i]) {
+			err = PAM_CONV_ERR;
+			goto fail;
+		}
+		switch (msg[i]->msg_style) {
+		case PAM_PROMPT_ECHO_OFF:
+			if (!pw) {
+				err = PAM_CONV_ERR;
+				goto fail;
+			}
+			pwlen = strlen(pw) + 1;
+			if (!(r[i].resp = malloc(pwlen))) {
+				err = PAM_BUF_ERR;
+				goto fail;
+			}
+			memcpy(r[i].resp, pw, pwlen);
+			r[i].resp_retcode = 0;
+			break;
+		case PAM_TEXT_INFO:
+		case PAM_ERROR_MSG:
+			r[i].resp = NULL;
+			r[i].resp_retcode = 0;
+			break;
+		default:
+			err = PAM_CONV_ERR;
+			goto fail;
+		}
+	}
+
+	*resp = r;
+	return PAM_SUCCESS;
+
+fail:
+	for (j = 0; j < i; j++) {
+		if (r[j].resp) {
+			explicit_bzero(r[j].resp, strlen(r[j].resp));
+			free(r[j].resp);
+		}
+	}
+	free(r);
+	*resp = NULL;
+	return err;
+}
+
+static void
+notify_systemd_ready(void)
+{
+	const char *sockpath;
+	struct sockaddr_un addr;
+	size_t len;
+	socklen_t addrlen;
+	int fd;
+
+	sockpath = getenv("NOTIFY_SOCKET");
+	if (!sockpath)
+		return;
+	if (sockpath[0] != '/' && sockpath[0] != '@')
+		goto out;
+	len = strlen(sockpath);
+	if (len < 2 || len >= sizeof(addr.sun_path))
+		goto out;
+
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	memcpy(addr.sun_path, sockpath, len);
+	if (addr.sun_path[0] == '@') {
+		addr.sun_path[0] = '\0';
+		addrlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len);
+	} else {
+		addrlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
+	}
+
+	fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd >= 0) {
+		(void)sendto(fd, "READY=1", 7, MSG_NOSIGNAL,
+		             (struct sockaddr *)&addr, addrlen);
+		close(fd);
+	}
+out:
+	unsetenv("NOTIFY_SOCKET");
+}
+
+static char *
+getusername(uid_t uid)
+{
+	struct passwd *pw;
+	char *name;
+	size_t len;
+
+	/* Look up the real caller's username from UID, never $USER */
 	errno = 0;
-	if (!(pw = getpwuid(getuid()))) {
+	if (!(pw = getpwuid(uid))) {
 		if (errno)
 			die("slock: getpwuid: %s\n", strerror(errno));
 		else
 			die("slock: cannot retrieve password entry\n");
 	}
-	hash = pw->pw_passwd;
-
-#if HAVE_SHADOW_H
-	if (!strcmp(hash, "x")) {
-		struct spwd *sp;
-		if (!(sp = getspnam(pw->pw_name)))
-			die("slock: getspnam: cannot retrieve shadow entry. "
-			    "Make sure to suid or sgid slock.\n");
-		hash = sp->sp_pwdp;
-	}
-#else
-	if (!strcmp(hash, "*")) {
-#ifdef __OpenBSD__
-		if (!(pw = getpwuid_shadow(getuid())))
-			die("slock: getpwnam_shadow: cannot retrieve shadow entry. "
-			    "Make sure to suid or sgid slock.\n");
-		hash = pw->pw_passwd;
-#else
-		die("slock: getpwuid: cannot retrieve shadow entry. "
-		    "Make sure to suid or sgid slock.\n");
-#endif /* __OpenBSD__ */
-	}
-#endif /* HAVE_SHADOW_H */
-
-	return hash;
+	len = strlen(pw->pw_name) + 1;
+	if (!(name = malloc(len)))
+		die("slock: out of memory\n");
+	memcpy(name, pw->pw_name, len);
+	return name;
 }
 
 static void
 readpw(Display *dpy, struct xrandr *rr, struct lock **locks, int nscreens,
-       const char *hash)
+       const char *username)
 {
 	XRRScreenChangeNotifyEvent *rre;
-	char buf[32], passwd[256], *inputhash;
-	int num, screen, running, failure, oldc;
-	unsigned int len, color;
+	char buf[32], passwd[256];
+	int num, screen, running, failure, retval;
+	unsigned int len, color, oldc;
+	const char *service;
+	struct pam_conv conv;
+	pam_handle_t *pamh;
 	KeySym ksym;
 	XEvent ev;
 
@@ -158,17 +246,53 @@ readpw(Display *dpy, struct xrandr *rr, struct lock **locks, int nscreens,
 			switch (ksym) {
 			case XK_Return:
 				passwd[len] = '\0';
-				errno = 0;
-				if (!(inputhash = crypt(passwd, hash)))
-					fprintf(stderr, "slock: crypt: %s\n", strerror(errno));
-				else
-					running = !!strcmp(inputhash, hash);
+				service = len ? pam_service : pam_fprint_service;
+				conv.conv = pam_conv_fn;
+				conv.appdata_ptr = len ? passwd : NULL;
+
+				color = PAM;
+				for (screen = 0; screen < nscreens; screen++) {
+					XSetWindowBackground(dpy,
+					                     locks[screen]->win,
+					                     locks[screen]->colors[color]);
+					XClearWindow(dpy, locks[screen]->win);
+					XRaiseWindow(dpy, locks[screen]->win);
+				}
+				XSync(dpy, False);
+				oldc = color;
+
+				pamh = NULL;
+				retval = pam_start(service, username, &conv, &pamh);
+				if (retval == PAM_SUCCESS)
+					(void)pam_set_item(pamh, PAM_XDISPLAY,
+					                   DisplayString(dpy));
+				if (retval == PAM_SUCCESS)
+					retval = pam_authenticate(pamh, 0);
+				explicit_bzero(passwd, sizeof(passwd));
+				len = 0;
+				conv.appdata_ptr = NULL;
+				if (retval == PAM_SUCCESS)
+					retval = pam_acct_mgmt(pamh, 0);
+
+				if (retval == PAM_SUCCESS) {
+					running = 0;
+				} else {
+					fprintf(stderr, "slock: %s\n",
+					        pamh ? pam_strerror(pamh, retval)
+					             : "pam_start failed");
+					running = 1;
+				}
+				if (pamh)
+					pam_end(pamh, retval);
+
 				if (running) {
 					XBell(dpy, 100);
 					failure = 1;
+					XSync(dpy, False);
+					while (XCheckTypedEvent(dpy, KeyPress, &ev) ||
+					       XCheckTypedEvent(dpy, KeyRelease, &ev))
+						;
 				}
-				explicit_bzero(&passwd, sizeof(passwd));
-				len = 0;
 				break;
 			case XK_Escape:
 				explicit_bzero(&passwd, sizeof(passwd));
@@ -176,7 +300,7 @@ readpw(Display *dpy, struct xrandr *rr, struct lock **locks, int nscreens,
 				break;
 			case XK_BackSpace:
 				if (len)
-					passwd[--len] = '\0';
+					explicit_bzero(&passwd[--len], 1);
 				break;
 			default:
 				if (num && !iscntrl((unsigned char)buf[0]) &&
@@ -309,11 +433,9 @@ int
 main(int argc, char **argv) {
 	struct xrandr rr;
 	struct lock **locks;
-	struct passwd *pwd;
-	struct group *grp;
-	uid_t duid;
-	gid_t dgid;
-	const char *hash;
+	uid_t ruid;
+	gid_t rgid;
+	char *username;
 	Display *dpy;
 	int s, nlocks, nscreens;
 
@@ -324,37 +446,46 @@ main(int argc, char **argv) {
 		usage();
 	}
 
-	/* validate drop-user and -group */
-	errno = 0;
-	if (!(pwd = getpwnam(user)))
-		die("slock: getpwnam %s: %s\n", user,
-		    errno ? strerror(errno) : "user entry not found");
-	duid = pwd->pw_uid;
-	errno = 0;
-	if (!(grp = getgrnam(group)))
-		die("slock: getgrnam %s: %s\n", group,
-		    errno ? strerror(errno) : "group entry not found");
-	dgid = grp->gr_gid;
+	ruid = getuid();
+	rgid = getgid();
 
 #ifdef __linux__
 	dontkillme();
 #endif
 
-	hash = gethash();
-	errno = 0;
-	if (!crypt("", hash))
-		die("slock: crypt: %s\n", strerror(errno));
+	/* drop privileges permanently to the real caller before NSS or X11 */
+	if (geteuid() == 0) {
+		if (setgroups(0, NULL) < 0)
+			die("slock: setgroups: %s\n", strerror(errno));
+	}
+#ifdef __linux__
+	{
+		uid_t cr, ce, cs;
+		gid_t gr, ge, gs;
+
+		if (setresgid(rgid, rgid, rgid) < 0)
+			die("slock: setresgid: %s\n", strerror(errno));
+		if (setresuid(ruid, ruid, ruid) < 0)
+			die("slock: setresuid: %s\n", strerror(errno));
+		if (getresgid(&gr, &ge, &gs) < 0 ||
+		    gr != rgid || ge != rgid || gs != rgid ||
+		    getresuid(&cr, &ce, &cs) < 0 ||
+		    cr != ruid || ce != ruid || cs != ruid)
+			die("slock: failed to drop privileges\n");
+	}
+#else
+	if (setgid(rgid) < 0)
+		die("slock: setgid: %s\n", strerror(errno));
+	if (setuid(ruid) < 0)
+		die("slock: setuid: %s\n", strerror(errno));
+	if (geteuid() != ruid || getegid() != rgid)
+		die("slock: failed to drop privileges\n");
+#endif
+
+	username = getusername(ruid);
 
 	if (!(dpy = XOpenDisplay(NULL)))
 		die("slock: cannot open display\n");
-
-	/* drop privileges */
-	if (setgroups(0, NULL) < 0)
-		die("slock: setgroups: %s\n", strerror(errno));
-	if (setgid(dgid) < 0)
-		die("slock: setgid: %s\n", strerror(errno));
-	if (setuid(duid) < 0)
-		die("slock: setuid: %s\n", strerror(errno));
 
 	/* check for Xrandr support */
 	rr.active = XRRQueryExtension(dpy, &rr.evbase, &rr.errbase);
@@ -372,11 +503,17 @@ main(int argc, char **argv) {
 	XSync(dpy, 0);
 
 	/* did we manage to lock everything? */
-	if (nlocks != nscreens)
+	if (nlocks != nscreens) {
+		free(username);
 		return 1;
+	}
 
-	/* everything is now blank. Wait for the correct password */
-	readpw(dpy, &rr, locks, nscreens, hash);
+	/* notify systemd (if running under Type=notify) after lock windows are mapped */
+	notify_systemd_ready();
+
+	/* everything is now blank. Wait for the correct password or fingerprint */
+	readpw(dpy, &rr, locks, nscreens, username);
+	free(username);
 
 	return 0;
 }
